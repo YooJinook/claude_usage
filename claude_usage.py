@@ -5,6 +5,7 @@
 2) 원격(선택): 구독 한도 사용률(5시간/7일). --api 플래그가 있을 때만 호출.
 """
 import json
+import math
 import os
 import sys
 import time
@@ -18,6 +19,7 @@ CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "claude
 API_URL = "https://api.anthropic.com/api/oauth/usage"
 API_MIN_INTERVAL = 300  # 초. 사용량 API는 rate limit이 빡빡하므로 5분 캐시
 BACKOFF_MIN, BACKOFF_MAX = 120, 1800  # 429 등 실패 시 지수 백오프 범위(초)
+BACKOFF_SLACK = 5  # 백오프 종료 몇 초 전이면 만료로 간주
 
 
 def parse_ts(s):
@@ -126,8 +128,8 @@ def _fail(cache, msg, retry_after=None):
 
 
 def _with_warning(cache, msg):
-    wait = max(0, int(cache.get("backoff_until", 0) - time.time()))
-    note = f"{msg} — {wait // 60}분 {wait % 60}초 후 재시도" if wait else msg
+    wait = max(0, math.ceil(cache.get("backoff_until", 0) - time.time()))
+    note = f"{msg} — {wait // 60}분 {wait % 60}초 후 재시도" if wait else f"{msg} — 곧 재시도"
     if cache.get("data"):
         return dict(cache["data"], warning=note)
     return {"error": note}
@@ -139,8 +141,8 @@ def api_usage():
     # 신선한 캐시 재사용
     if cache.get("data") and now - cache.get("fetched", 0) < API_MIN_INTERVAL:
         return cache["data"]
-    # 백오프 중이면 호출하지 않음
-    if now < cache.get("backoff_until", 0):
+    # 백오프 중이면 호출하지 않음 (위젯 새로고침 주기와 겹쳐 1분 밀리지 않도록 5초 여유)
+    if now < cache.get("backoff_until", 0) - BACKOFF_SLACK:
         return _with_warning(cache, cache.get("last_error", "API 오류"))
 
     try:
