@@ -118,11 +118,16 @@ def _write_cache(c):
         pass
 
 
-def _fail(cache, msg, retry_after=None):
-    """실패를 기록하고 백오프를 건 뒤, 마지막 정상 데이터(있으면)에 경고를 붙여 반환."""
+def _fail(cache, msg, retry_after=None, headers=None):
+    """실패를 기록하고 백오프를 건 뒤, 마지막 정상 데이터(있으면)에 경고를 붙여 반환.
+
+    서버의 Retry-After가 짧아도 연속 실패 시엔 지수 백오프를 유지한다(둘 중 긴 쪽).
+    """
     fails = cache.get("fails", 0) + 1
-    wait = retry_after if retry_after else min(BACKOFF_MAX, BACKOFF_MIN * 2 ** (fails - 1))
+    wait = min(BACKOFF_MAX, max(BACKOFF_MIN * 2 ** (fails - 1), retry_after or 0))
     cache.update(fails=fails, backoff_until=time.time() + wait, last_error=msg)
+    if headers is not None:
+        cache["last_error_headers"] = headers  # 진단용
     _write_cache(cache)
     return _with_warning(cache, msg)
 
@@ -163,11 +168,13 @@ def api_usage():
     except urllib.error.HTTPError as e:
         retry_after = None
         try:
-            retry_after = max(BACKOFF_MIN, min(BACKOFF_MAX, int(e.headers.get("Retry-After", ""))))
+            retry_after = int(e.headers.get("Retry-After", ""))
         except (TypeError, ValueError):
             pass
+        hdrs = {k: v for k, v in (e.headers or {}).items()
+                if k.lower() == "retry-after" or "ratelimit" in k.lower()}
         msg = "API 호출 한도 초과(429)" if e.code == 429 else f"API 오류: HTTP {e.code}"
-        return _fail(cache, msg, retry_after)
+        return _fail(cache, msg, retry_after, hdrs)
     except Exception as e:
         return _fail(cache, f"API 오류: {e}")
 
