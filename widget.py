@@ -211,6 +211,8 @@ class Widget:
             if "error" in api:
                 self.label(api["error"], 8, "#e0a33a", pady=(0, 4))
             else:
+                if api.get("warning"):
+                    self.label(api["warning"], 8, "#e0a33a", pady=(0, 4))
                 for key, v in api.get("limits", {}).items():
                     pct = v["utilization"]
                     self.label(f"{LIMIT_NAMES.get(key, key)}   {pct:.0f}%", 9, FG, bold=True)

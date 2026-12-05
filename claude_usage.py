@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -15,7 +16,8 @@ from pathlib import Path
 CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude"))
 CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "claude-usage-widget.json"
 API_URL = "https://api.anthropic.com/api/oauth/usage"
-API_MIN_INTERVAL = 55  # 초. 너무 자주 호출하지 않도록 캐시
+API_MIN_INTERVAL = 300  # 초. 사용량 API는 rate limit이 빡빡하므로 5분 캐시
+BACKOFF_MIN, BACKOFF_MAX = 120, 1800  # 429 등 실패 시 지수 백오프 범위(초)
 
 
 def parse_ts(s):
@@ -99,20 +101,53 @@ def local_usage():
     }
 
 
-def api_usage():
-    # 캐시가 신선하면 재사용
+def _read_cache():
     try:
-        c = json.loads(CACHE.read_text())
-        if time.time() - c.get("fetched", 0) < API_MIN_INTERVAL:
-            return c["data"]
+        return json.loads(CACHE.read_text())
     except Exception:
+        return {}
+
+
+def _write_cache(c):
+    try:
+        CACHE.parent.mkdir(parents=True, exist_ok=True)
+        CACHE.write_text(json.dumps(c))
+    except OSError:
         pass
+
+
+def _fail(cache, msg, retry_after=None):
+    """실패를 기록하고 백오프를 건 뒤, 마지막 정상 데이터(있으면)에 경고를 붙여 반환."""
+    fails = cache.get("fails", 0) + 1
+    wait = retry_after if retry_after else min(BACKOFF_MAX, BACKOFF_MIN * 2 ** (fails - 1))
+    cache.update(fails=fails, backoff_until=time.time() + wait, last_error=msg)
+    _write_cache(cache)
+    return _with_warning(cache, msg)
+
+
+def _with_warning(cache, msg):
+    wait = max(0, int(cache.get("backoff_until", 0) - time.time()))
+    note = f"{msg} — {wait // 60}분 {wait % 60}초 후 재시도" if wait else msg
+    if cache.get("data"):
+        return dict(cache["data"], warning=note)
+    return {"error": note}
+
+
+def api_usage():
+    cache = _read_cache()
+    now = time.time()
+    # 신선한 캐시 재사용
+    if cache.get("data") and now - cache.get("fetched", 0) < API_MIN_INTERVAL:
+        return cache["data"]
+    # 백오프 중이면 호출하지 않음
+    if now < cache.get("backoff_until", 0):
+        return _with_warning(cache, cache.get("last_error", "API 오류"))
 
     try:
         cred = json.loads((CLAUDE_DIR / ".credentials.json").read_text())["claudeAiOauth"]
     except Exception as e:
         return {"error": f"자격 증명을 읽을 수 없음: {e}"}
-    if cred.get("expiresAt", 0) / 1000 < time.time():
+    if cred.get("expiresAt", 0) / 1000 < now:
         return {"error": "토큰 만료 — claude를 한 번 실행하면 갱신됩니다"}
 
     req = urllib.request.Request(API_URL, headers={
@@ -123,18 +158,23 @@ def api_usage():
     try:
         with urllib.request.urlopen(req, timeout=10) as r:
             raw = json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        retry_after = None
+        try:
+            retry_after = max(BACKOFF_MIN, min(BACKOFF_MAX, int(e.headers.get("Retry-After", ""))))
+        except (TypeError, ValueError):
+            pass
+        msg = "API 호출 한도 초과(429)" if e.code == 429 else f"API 오류: HTTP {e.code}"
+        return _fail(cache, msg, retry_after)
     except Exception as e:
-        return {"error": f"API 오류: {e}"}
+        return _fail(cache, f"API 오류: {e}")
 
     limits = {}
     for k, v in raw.items():
         if isinstance(v, dict) and "utilization" in v and v["utilization"] is not None:
             limits[k] = {"utilization": float(v["utilization"]), "resets_at": v.get("resets_at")}
     data = {"limits": limits, "plan": cred.get("subscriptionType")}
-    try:
-        CACHE.write_text(json.dumps({"fetched": time.time(), "data": data}))
-    except OSError:
-        pass
+    _write_cache({"fetched": now, "data": data})
     return data
 
 
