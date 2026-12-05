@@ -17,7 +17,8 @@ from pathlib import Path
 CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude"))
 CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "claude-usage-widget.json"
 API_URL = "https://api.anthropic.com/api/oauth/usage"
-API_MIN_INTERVAL = 900  # 초. 사용량 API는 rate limit이 빡빡하므로 15분 캐시
+API_MIN_INTERVAL = 900  # 초. 사용량 API는 rate limit이 빡빡하므로 평소엔 15분 캐시
+API_ACTIVE_INTERVAL = 300  # 초. 마지막 조회 이후 로컬 Claude Code 사용이 있으면 5분
 BACKOFF_MIN, BACKOFF_MAX = 120, 1800  # 429 등 실패 시 지수 백오프 범위(초)
 BACKOFF_SLACK = 5  # 백오프 종료 몇 초 전이면 만료로 간주
 
@@ -100,6 +101,7 @@ def local_usage():
         "today": summarize([e for e in entries if e[0] >= today_start]),
         "week": summarize(entries),
         "models_output_7d": dict(sorted(models.items(), key=lambda kv: -kv[1])),
+        "last_activity": entries[-1][0].timestamp() if entries else None,
     }
 
 
@@ -136,16 +138,25 @@ def _with_warning(cache, msg):
     wait = max(0, math.ceil(cache.get("backoff_until", 0) - time.time()))
     note = f"{msg} — {wait // 60}분 {wait % 60}초 후 재시도" if wait else f"{msg} — 곧 재시도"
     if cache.get("data"):
-        return dict(cache["data"], warning=note)
+        return dict(cache["data"], fetched=cache.get("fetched"), warning=note)
     return {"error": note}
 
 
-def api_usage():
+def api_usage(force=False, last_activity=None):
+    """구독 한도 조회.
+
+    force: 캐시를 무시하고 즉시 조회(수동 새로고침). 429 백오프 중에는 force여도 기다린다.
+    last_activity: 로컬 Claude Code 마지막 사용 시각(epoch). 마지막 조회 이후 사용이 있으면
+                   더 짧은 주기(API_ACTIVE_INTERVAL)로 조회한다.
+    """
     cache = _read_cache()
     now = time.time()
+    fetched = cache.get("fetched", 0)
+    active = last_activity is not None and last_activity > fetched
+    interval = API_ACTIVE_INTERVAL if active else API_MIN_INTERVAL
     # 신선한 캐시 재사용
-    if cache.get("data") and now - cache.get("fetched", 0) < API_MIN_INTERVAL:
-        return cache["data"]
+    if not force and cache.get("data") and now - fetched < interval:
+        return dict(cache["data"], fetched=fetched)
     # 백오프 중이면 호출하지 않음 (위젯 새로고침 주기와 겹쳐 1분 밀리지 않도록 5초 여유)
     if now < cache.get("backoff_until", 0) - BACKOFF_SLACK:
         return _with_warning(cache, cache.get("last_error", "API 오류"))
@@ -184,13 +195,14 @@ def api_usage():
             limits[k] = {"utilization": float(v["utilization"]), "resets_at": v.get("resets_at")}
     data = {"limits": limits, "plan": cred.get("subscriptionType")}
     _write_cache({"fetched": now, "data": data})
-    return data
+    return dict(data, fetched=now)
 
 
 def main():
-    out = {"updated": datetime.now().astimezone().isoformat(), "local": local_usage()}
+    loc = local_usage()
+    out = {"updated": datetime.now().astimezone().isoformat(), "local": loc}
     if "--api" in sys.argv:
-        out["api"] = api_usage()
+        out["api"] = api_usage(force="--force" in sys.argv, last_activity=loc["last_activity"])
     print(json.dumps(out, ensure_ascii=False))
 
 

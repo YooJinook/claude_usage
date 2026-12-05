@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import threading
+import time
 import tkinter as tk
 from datetime import datetime
 from pathlib import Path
@@ -75,6 +76,16 @@ def fmt_reset(iso):
     return f"{left} 후 초기화 ({t.astimezone():%m/%d %H:%M})"
 
 
+def fmt_age(ts):
+    if not ts:
+        return ""
+    secs = int(time.time() - ts)
+    if secs < 60:
+        return "방금"
+    m = secs // 60
+    return f"{m}분 전" if m < 60 else f"{m // 60}시간 {m % 60}분 전"
+
+
 def bar_color(pct):
     if pct >= 90:
         return "#e5534b"
@@ -107,7 +118,7 @@ class Widget:
         self.menu = tk.Menu(self.root, tearoff=0)
         self.api_var = tk.BooleanVar(value=self.conf["use_api"])
         self.top_var = tk.BooleanVar(value=self.conf["topmost"])
-        self.menu.add_command(label="지금 새로고침", command=self.refresh)
+        self.menu.add_command(label="지금 새로고침", command=lambda: self.refresh(force=True))
         self.menu.add_checkbutton(label="구독 한도(%) 표시", variable=self.api_var, command=self.toggle_api)
         self.menu.add_checkbutton(label="항상 위", variable=self.top_var, command=self.toggle_top)
         self.menu.add_separator()
@@ -149,7 +160,7 @@ class Widget:
         self.apply_window_flags()
 
     # ---- 데이터 ----
-    def refresh(self):
+    def refresh(self, force=False):
         if getattr(self, "_job", None):
             self.root.after_cancel(self._job)
         use_api = self.conf["use_api"]
@@ -158,7 +169,8 @@ class Widget:
             try:
                 d = {"local": claude_usage.local_usage()}
                 if use_api:
-                    d["api"] = claude_usage.api_usage()
+                    d["api"] = claude_usage.api_usage(
+                        force=force, last_activity=d["local"]["last_activity"])
             except Exception as ex:  # 위젯이 죽지 않도록
                 d = {"error": str(ex)}
             d["updated"] = datetime.now()
@@ -213,9 +225,11 @@ class Widget:
             else:
                 if api.get("warning"):
                     self.label(api["warning"], 8, "#e0a33a", pady=(0, 4))
+                age = fmt_age(api.get("fetched"))
                 for key, v in api.get("limits", {}).items():
                     pct = v["utilization"]
-                    self.label(f"{LIMIT_NAMES.get(key, key)}   {pct:.0f}%", 9, FG, bold=True)
+                    self.label(f"{LIMIT_NAMES.get(key, key)}   {pct:.0f}%" + (f"  · {age}" if age else ""),
+                               9, FG, bold=True)
                     self.bar(pct)
                     reset = fmt_reset(v.get("resets_at"))
                     if reset:
