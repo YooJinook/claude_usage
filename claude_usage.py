@@ -17,7 +17,7 @@ from pathlib import Path
 CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude"))
 CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "claude-usage-widget.json"
 API_URL = "https://api.anthropic.com/api/oauth/usage"
-API_MIN_INTERVAL = 300  # 초. 사용량 API는 rate limit이 빡빡하므로 5분 캐시
+API_MIN_INTERVAL = 900  # 초. 사용량 API는 rate limit이 빡빡하므로 15분 캐시
 BACKOFF_MIN, BACKOFF_MAX = 120, 1800  # 429 등 실패 시 지수 백오프 범위(초)
 BACKOFF_SLACK = 5  # 백오프 종료 몇 초 전이면 만료로 간주
 
